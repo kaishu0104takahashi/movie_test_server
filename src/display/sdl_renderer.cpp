@@ -132,7 +132,6 @@ void SdlRenderer::render_frame(AVFrame* frame, const ControlState& state) {
         SDL_Color green = {0, 255, 0, 255};
         SDL_Color red = {255, 0, 0, 255};
         SDL_Color gray = {150, 150, 150, 255};
-        SDL_Color blue = {0, 150, 255, 255};
 
         // レイアウト定義 (画面下部に3つのボックスを配置)
         int margin = 20;
@@ -147,7 +146,7 @@ void SdlRenderer::render_frame(AVFrame* frame, const ControlState& state) {
         draw_text("[TAB] Toggle HUD | [ESC] Fullscreen | [Q] Quit", 10, 10, white);
 
         // ==============================================================
-        // ① 左ボックス：速度メーター ＆ 操作インジケータ
+        // ① 左ボックス：速度メーター（予約領域） ＆ オートクルーズ表記
         // ==============================================================
         int left_x = margin;
         fill_rect(left_x, box_y, box_w, box_h, bg_color);
@@ -155,41 +154,12 @@ void SdlRenderer::render_frame(AVFrame* frame, const ControlState& state) {
         
         draw_text("Speed & Control", left_x + 10, box_y + 10, white);
 
-        // 速度とクルーズ状態
-        snprintf(buf, sizeof(buf), "Speed: %d km /h  ", state.target_speed);
-        draw_text(buf, left_x + 10, box_y + 45, green);
-        snprintf(buf, sizeof(buf), "  Cruise: %s", state.cruise_set ? "ON" : "OFF");
-        draw_text(buf, left_x + 200, box_y + 45, state.cruise_set ? green : gray);
+        // オートクルーズ状態と設定速度の表記
+        snprintf(buf, sizeof(buf), "Cruise: %s (%d km/h)", state.cruise_set ? "ON" : "OFF", state.target_speed);
+        draw_text(buf, left_x + 10, box_y + 45, state.cruise_set ? green : gray);
 
-        // メーターバーの座標計算
-        int bar_label_w = 60;
-        int bar_x = left_x + bar_label_w + 10;
-        int bar_w = box_w - bar_label_w - 30;
-        int bar_h = 14;
-
-        // アクセル (1.0 = 0% / -1.0 = 100%)
-        float throt_ratio = std::max(0.0f, std::min(1.0f, (1.0f - state.throttle) / 2.0f));
-        draw_text("THR", left_x + 10, box_y + 85, white);
-        draw_rect(bar_x, box_y + 90, bar_w, bar_h, gray);
-        fill_rect(bar_x, box_y + 90, static_cast<int>(bar_w * throt_ratio), bar_h, green);
-
-        // ブレーキ (1.0 = 0% / -1.0 = 100%)
-        float brake_ratio = std::max(0.0f, std::min(1.0f, (1.0f - state.brake) / 2.0f));
-        draw_text("BRK", left_x + 10, box_y + 115, white);
-        draw_rect(bar_x, box_y + 120, bar_w, bar_h, gray);
-        fill_rect(bar_x, box_y + 120, static_cast<int>(bar_w * brake_ratio), bar_h, red);
-
-        // ステアリング (-1.0 = 左 / 0.0 = 中央 / 1.0 = 右)
-        float steer_val = std::max(-1.0f, std::min(1.0f, state.steer));
-        int steer_px = static_cast<int>(steer_val * (bar_w / 2.0f));
-        draw_text("STR", left_x + 10, box_y + 145, white);
-        draw_rect(bar_x, box_y + 150, bar_w, bar_h, gray);
-        fill_rect(bar_x + bar_w / 2, box_y + 145, 2, bar_h + 10, white); // センターライン
-        if (steer_px < 0) {
-            fill_rect(bar_x + bar_w / 2 + steer_px, box_y + 150, -steer_px, bar_h, blue);
-        } else {
-            fill_rect(bar_x + bar_w / 2, box_y + 150, steer_px, bar_h, blue);
-        }
+        // ※将来的にここに車体側(Ras4)の速度センサメーターを描画できます
+        draw_text("No Data", left_x + box_w / 2 - 45, box_y + 115, gray);
 
         // ==============================================================
         // ② 中央ボックス：電力量メーター（予約領域）
