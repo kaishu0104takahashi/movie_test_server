@@ -24,11 +24,14 @@ SdlRenderer::SdlRenderer(const std::string& title, int width, int height)
         title.c_str(),
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         width_, height_,
-        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE
+        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_MAXIMIZED
     );
     if (!window_) {
         throw std::runtime_error(std::string("エラー: ウィンドウの作成に失敗 -> ") + SDL_GetError());
     }
+
+    // 起動直後はフルスクリーンにする（解除時の戻り先を最大化状態にしておく）
+    SDL_SetWindowFullscreen(window_, SDL_WINDOW_FULLSCREEN_DESKTOP);
 
     renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!renderer_) {
@@ -43,6 +46,14 @@ SdlRenderer::~SdlRenderer() {
     if (renderer_) SDL_DestroyRenderer(renderer_);
     if (window_) SDL_DestroyWindow(window_);
     SDL_Quit();
+}
+
+bool SdlRenderer::is_audio_muted() const {
+    return audio_muted_;
+}
+
+void SdlRenderer::set_audio_muted(bool muted) {
+    audio_muted_ = muted;
 }
 
 void SdlRenderer::draw_text(const std::string& text, int x, int y, SDL_Color color) {
@@ -131,6 +142,7 @@ void SdlRenderer::render_frame(AVFrame* frame, const ControlState& state) {
         SDL_Color white = {255, 255, 255, 255};
         SDL_Color green = {0, 255, 0, 255};
         SDL_Color red = {255, 0, 0, 255};
+        SDL_Color yellow = {255, 255, 0, 255};
         SDL_Color gray = {150, 150, 150, 255};
 
         // レイアウト定義 (画面下部に3つのボックスを配置)
@@ -142,8 +154,9 @@ void SdlRenderer::render_frame(AVFrame* frame, const ControlState& state) {
 
         char buf[128];
 
-        // トップ左のヘルプテキスト
-        draw_text("[TAB] Toggle HUD | [ESC] Fullscreen | [Q] Quit", 10, 10, white);
+        // トップ左のヘルプテキストと音声ミュート状態
+        draw_text("[TAB] Toggle HUD | [ESC] Fullscreen | [M / Triangle] Audio Mute | [Q] Quit", 10, 10, white);
+        draw_text(audio_muted_ ? "Audio: MUTED" : "Audio: ON", 10, 42, audio_muted_ ? yellow : green);
 
         // ==============================================================
         // ① 左ボックス：速度メーター（予約領域） ＆ オートクルーズ表記
@@ -154,8 +167,8 @@ void SdlRenderer::render_frame(AVFrame* frame, const ControlState& state) {
         
         draw_text("Speed & Control", left_x + 10, box_y + 10, white);
 
-        // オートクルーズ状態と設定速度の表記
-        snprintf(buf, sizeof(buf), "Cruise: %s (%d km/h)", state.cruise_set ? "ON" : "OFF", state.target_speed);
+        // オートクルーズ状態の表記（速度計算はvehicle側担当のためON/OFFのみ表示）
+        snprintf(buf, sizeof(buf), "Cruise: %s", state.cruise_set ? "ON" : "OFF");
         draw_text(buf, left_x + 10, box_y + 45, state.cruise_set ? green : gray);
 
         // ※将来的にここに車体側(Ras4)の速度センサメーターを描画できます
@@ -181,18 +194,21 @@ void SdlRenderer::render_frame(AVFrame* frame, const ControlState& state) {
         draw_text("System Status", right_x + 10, box_y + 10, white);
 
         snprintf(buf, sizeof(buf), "Camera  : %s", state.cam_on ? "ON" : "OFF");
-        draw_text(buf, right_x + 10, box_y + 50, state.cam_on ? green : red);
+        draw_text(buf, right_x + 10, box_y + 46, state.cam_on ? green : red);
 
         snprintf(buf, sizeof(buf), "Cockpit : %s", state.cockpit_connected ? "Connected" : "Disconnected");
-        draw_text(buf, right_x + 10, box_y + 90, state.cockpit_connected ? green : red);
+        draw_text(buf, right_x + 10, box_y + 78, state.cockpit_connected ? green : red);
 
-        snprintf(buf, sizeof(buf), "Vehicle : %s", state.client_connected ? "Connected" : "Disconnected");
-        draw_text(buf, right_x + 10, box_y + 130, state.client_connected ? green : red);
+        snprintf(buf, sizeof(buf), "Client  : %s", state.client_connected ? "Connected" : "Disconnected");
+        draw_text(buf, right_x + 10, box_y + 110, state.client_connected ? green : red);
 
-        // 障害物検知アラート (右下に配置)
+        snprintf(buf, sizeof(buf), "Vehicle : %s", state.vehicle_connected ? "Connected" : "Disconnected");
+        draw_text(buf, right_x + 10, box_y + 142, state.vehicle_connected ? green : red);
+
+        // 障害物検知アラート (右上に配置)
         if (state.distance_alert == 1) {
-            draw_text("ALERT", right_x + box_w - 90, box_y + 15, red);
-            fill_circle(right_x + box_w - 30, box_y + 28, 12, red);
+            draw_text("ALERT", right_x + box_w - 115, box_y + 12, red);
+            fill_circle(right_x + box_w - 25, box_y + 25, 11, red);
         }
     }
 
@@ -208,13 +224,22 @@ bool SdlRenderer::poll_events() {
         if (event.type == SDL_KEYDOWN) {
             if (event.key.keysym.sym == SDLK_ESCAPE) {
                 Uint32 is_fullscreen = SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN_DESKTOP;
-                SDL_SetWindowFullscreen(window_, is_fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+                if (is_fullscreen) {
+                    SDL_SetWindowFullscreen(window_, 0);
+                    SDL_MaximizeWindow(window_);
+                } else {
+                    SDL_SetWindowFullscreen(window_, SDL_WINDOW_FULLSCREEN_DESKTOP);
+                }
             }
             if (event.key.keysym.sym == SDLK_q) {
                 return false;
             }
             if (event.key.keysym.sym == SDLK_TAB) {
                 show_overlay_ = !show_overlay_; 
+            }
+            if (event.key.keysym.sym == SDLK_m) {
+                audio_muted_ = !audio_muted_;
+                std::cout << "[SdlRenderer] Audio: " << (audio_muted_ ? "MUTED" : "ON") << std::endl;
             }
         }
     }

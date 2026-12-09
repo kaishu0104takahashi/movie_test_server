@@ -6,7 +6,7 @@
 #include <mutex>
 #include <string>
 #include <netinet/in.h>
-#include <chrono> // ★追加：時間計測用
+#include <chrono>
 
 // UI描画用に保持する操作データの構造体
 struct ControlState {
@@ -21,17 +21,18 @@ struct ControlState {
     int cruise_speed_down = 0;
     int target_speed = 0; 
     int cam_on = 0;
+    bool audio_muted = true; // 追加: コックピット(△ボタン)からの音声ミュート状態
 
-    int distance_alert = 0; // ★追加：障害物検知フラグ
+    int distance_alert = 0; // 障害物検知フラグ
 
-    // ★追加：接続状態フラグ
-    bool cockpit_connected = false;
-    bool client_connected = false; 
+    // 接続状態フラグ
+    bool cockpit_connected = false; // cokpit <-> rpi5-server
+    bool client_connected = false;  // rpi5-server <-> rpi5-client (4G)
+    bool vehicle_connected = false; // rpi5-client <-> vehicle (車内LAN・制御アプリ)
 };
 
 class ControlRelay {
 public:
-    // ★追加: 距離センサの受信用ポート番号(local_dist_port)を引数に追加
     ControlRelay(int local_car_port, int local_cam_port, const std::string& target_ip, int target_car_port, int target_cam_port, int local_dist_port);
     ~ControlRelay();
 
@@ -46,17 +47,17 @@ private:
 
     std::atomic<bool> keep_running_{true};
     std::thread car_thread_;
-    std::thread dist_thread_; // ★追加：距離フラグ（兼 生存確認）受信スレッド
+    std::thread dist_thread_; // 距離フラグ（兼 生存確認）受信スレッド
     
     ControlState state_;
     std::mutex mtx_;
 
-    // ★追加：最終受信時刻を記録する変数
+    // 最終受信時刻を記録する変数
     std::chrono::steady_clock::time_point last_cockpit_recv_time_;
     std::chrono::steady_clock::time_point last_client_recv_time_;
 
     void car_relay_loop(int local_port);
-    void dist_receive_loop(int local_port); // ★追加
+    void dist_receive_loop(int local_port);
 };
 
 #endif

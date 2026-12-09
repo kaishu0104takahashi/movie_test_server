@@ -3,14 +3,14 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
-#include <algorithm> // std::max, std::min 用
-#include <cmath>     // std::round 用
 
 ControlRelay::ControlRelay(int local_car_port, int local_cam_port, const std::string& target_ip, int target_car_port, int target_cam_port, int local_dist_port)
     : target_ip_(target_ip), target_car_port_(target_car_port), target_cam_port_(target_cam_port), local_dist_port_(local_dist_port) {
     
-    last_cockpit_recv_time_ = std::chrono::steady_clock::now();
-    last_client_recv_time_ = std::chrono::steady_clock::now();
+    // 起動直後に未受信のまま Connected 表示にならないよう1秒前で初期化
+    auto init_time = std::chrono::steady_clock::now() - std::chrono::milliseconds(1000);
+    last_cockpit_recv_time_ = init_time;
+    last_client_recv_time_ = init_time;
 
     car_thread_ = std::thread(&ControlRelay::car_relay_loop, this, local_car_port);
     dist_thread_ = std::thread(&ControlRelay::dist_receive_loop, this, local_dist_port);
@@ -28,6 +28,12 @@ ControlState ControlRelay::get_current_state() {
     auto now = std::chrono::steady_clock::now();
     state_.cockpit_connected = (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cockpit_recv_time_).count() < 1000);
     state_.client_connected = (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_client_recv_time_).count() < 1000);
+
+    // rpi5-client(4G)が途絶している場合は、vehicle側も未接続・アラートクリアとして扱う
+    if (!state_.client_connected) {
+        state_.vehicle_connected = false;
+        state_.distance_alert = 0;
+    }
 
     return state_;
 }
@@ -49,13 +55,10 @@ void ControlRelay::car_relay_loop(int local_port) {
     target_addr.sin_port = htons(target_car_port_);
     inet_pton(AF_INET, target_ip_.c_str(), &target_addr.sin_addr);
 
-    unsigned char buf[8]; 
-    
-    // 状態記憶用の変数
-    int prev_up = 0;
-    int prev_down = 0;
-    int target_speed = 0;
-    bool pedal_lockout = false; // クルーズ解除時の急発進防止フラグ
+    unsigned char buf[8];
+    auto local_last_cockpit_recv_time = std::chrono::steady_clock::now() - std::chrono::milliseconds(1000);
+    bool has_received = false;
+    bool in_failsafe = false;
 
     while (keep_running_) {
         // recvが100msでタイムアウトしてループが回り続ける
@@ -63,113 +66,65 @@ void ControlRelay::car_relay_loop(int local_port) {
         auto now = std::chrono::steady_clock::now();
 
         if (len == 8) {
+            // buf[5]: bit0=カメラON/OFF, bit1=音声ON(1)/ミュート(0)
+            int cam_on = (buf[5] & 0x01) ? 1 : 0;
+            bool audio_muted = ((buf[5] & 0x02) == 0);
+
+            // rpi5-client / vehicle 側には従来どおり 0 または 1 のみを転送する
+            buf[5] = static_cast<unsigned char>(cam_on);
+
+            // コックピットからの8バイトを車両側(rpi5-client)へ転送
+            sendto(sock, buf, len, 0, (struct sockaddr*)&target_addr, sizeof(target_addr));
+
+            local_last_cockpit_recv_time = now;
+            if (in_failsafe) {
+                std::cout << "[ControlRelay] コックピット通信が復帰しました。" << std::endl;
+                in_failsafe = false;
+            }
+            has_received = true;
+
             {
                 std::lock_guard<std::mutex> lock(mtx_);
-                // データを受信したら現在時刻に更新
                 last_cockpit_recv_time_ = now;
 
                 state_.steer = (buf[0] - 126.0f) / 126.0f;
-                // ペダルの初期値(全閉)は 1.0、最大踏み込みは -1.0
-                float raw_throttle = (buf[1] - 126.0f) / 126.0f;
+                state_.throttle = (buf[1] - 126.0f) / 126.0f;
                 state_.brake = (buf[2] - 126.0f) / 126.0f;
                 state_.horn = buf[3];
-
-                int current_cruise = buf[4];
-                int current_up = buf[6];
-                int current_down = buf[7];
-
-                // クルーズがONからOFFに切り替わった瞬間に安全装置を作動
-                if (state_.cruise_set == 1 && current_cruise == 0) {
-                    pedal_lockout = true;
-                    target_speed = 0;
-                }
-
-                state_.cruise_set = current_cruise;
-                state_.cam_on = buf[5]; 
-
-                float final_throttle = raw_throttle;
-
-                // --- クルーズON: 自動制御（物理アクセルの値は送らず、目標速度に対応した値を送る） ---
-                if (state_.cruise_set == 1) {
-                    if (current_up == 1 && prev_up == 0) {
-                        target_speed += 5;
-                        if (target_speed > 30) target_speed = 30; // 上限30km/h
-                    }
-                    if (current_down == 1 && prev_down == 0) {
-                        target_speed -= 5;
-                        if (target_speed < 0) target_speed = 0;   // 下限0km/h
-                    }
-
-                    // 目標速度(0〜30km/h)に合わせて、全閉(1.0)から上限(0.0: 半分)まで段階的に変化させる
-                    final_throttle = 1.0f - (target_speed / 30.0f) * 1.0f;
-                    pedal_lockout = false; // ON中はロック待機不要
-                } 
-                // --- クルーズOFF: 物理ペダル または 安全装置 ---
-                else {
-                    target_speed = 0;
-                    if (pedal_lockout) {
-                        if (raw_throttle >= 0.9f) {
-                            pedal_lockout = false; // ペダルが完全に離された(1.0付近)ら安全装置解除
-                        } else {
-                            final_throttle = 1.0f; // 離されるまでは強制的にアクセル全閉(1.0)を出力
-                        }
-                    }
-                }
-
-                // --- 安全なバイト変換（計算されたアクセル値で buf[1] を上書き） ---
-                int throt_val = static_cast<int>(std::round(126.0f + final_throttle * 126.0f));
-                buf[1] = static_cast<unsigned char>(std::max(0, std::min(252, throt_val)));
-
-                // 今回のボタン状態を次回用に記憶
-                prev_up = current_up;
-                prev_down = current_down;
-
-                // 画面表示用に構造体へセット
-                state_.throttle = final_throttle;
-                state_.target_speed = target_speed;
+                state_.cruise_set = buf[4];
+                state_.cam_on = cam_on;
+                state_.audio_muted = audio_muted;
+                state_.cruise_speed_up = buf[6];
+                state_.cruise_speed_down = buf[7];
+                state_.target_speed = 0; // サーバー側では目標速度を計算しない
             }
-            
-            // 目標速度の統合とリセット
-            buf[6] = static_cast<unsigned char>(target_speed);
-            buf[7] = 0; 
-            
-            // 車両側(rpi5-client)へ送信
-            sendto(sock, buf, len, 0, (struct sockaddr*)&target_addr, sizeof(target_addr));
         }
 
         // ==============================================================
         // コックピットの通信切断（1秒以上途絶）を検知した場合のフェールセーフ
+        // ※ vehicle側の0.5秒タイムアウト緊急ブレーキを発動させるため、
+        //    ダミーパケットは送信せず中継停止＋サーバーUIリセットのみ行う
         // ==============================================================
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cockpit_recv_time_).count() >= 1000) {
-            unsigned char safe_buf[8];
-            safe_buf[0] = 126; // ステアリング中央
-            safe_buf[1] = 252; // アクセル全閉
-            safe_buf[2] = 252; // ブレーキ全閉
-            safe_buf[3] = 0;   // ホーンOFF
-            safe_buf[4] = 0;   // クルーズOFF
-            safe_buf[5] = 0;   // カメラOFF
-            safe_buf[6] = 0;   // 目標速度 0km/h
-            safe_buf[7] = 0;   // 予約枠
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - local_last_cockpit_recv_time).count() >= 1000) {
+            if (has_received && !in_failsafe) {
+                std::cout << "[ControlRelay] コックピット通信途絶(1秒以上)を検知。中継停止・UIリセットへ移行します。" << std::endl;
+                in_failsafe = true;
+            }
 
             {
                 std::lock_guard<std::mutex> lock(mtx_);
-                // 内部状態とサーバー画面のUI表示も安全状態にリセット
-                target_speed = 0;
-                prev_up = 0;
-                prev_down = 0;
-                pedal_lockout = false;
-
+                // サーバー画面のUI表示を安全状態にリセット
                 state_.steer = 0.0f;
                 state_.throttle = 1.0f;
                 state_.brake = 1.0f;
                 state_.horn = 0;
                 state_.cruise_set = 0;
                 state_.cam_on = 0;
+                state_.audio_muted = true;
+                state_.cruise_speed_up = 0;
+                state_.cruise_speed_down = 0;
                 state_.target_speed = 0;
             }
-            
-            // rpi5-clientへ「カメラOFF・初期状態」のパケットを送り続ける（約100ms間隔）
-            sendto(sock, safe_buf, sizeof(safe_buf), 0, (struct sockaddr*)&target_addr, sizeof(target_addr));
         }
     }
     close(sock);
@@ -194,7 +149,9 @@ void ControlRelay::dist_receive_loop(int local_port) {
             std::lock_guard<std::mutex> lock(mtx_);
             // クライアント(rpi5-client)からデータを受信したら現在時刻に更新
             last_client_recv_time_ = std::chrono::steady_clock::now();
-            state_.distance_alert = buf[0];
+            // bit0: 障害物アラート / bit1: client<->vehicle接続状態
+            state_.distance_alert = (buf[0] & 0x01) ? 1 : 0;
+            state_.vehicle_connected = ((buf[0] & 0x02) != 0);
         }
     }
     close(sock);

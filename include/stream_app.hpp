@@ -7,6 +7,7 @@
 #include "stream/receiver_thread.hpp"
 #include "display/sdl_renderer.hpp"
 #include "stream/control_relay.hpp"
+#include "stream/audio_receiver_thread.hpp"
 
 class StreamApp {
 public:
@@ -19,6 +20,8 @@ private:
     std::unique_ptr<ReceiverThread> receiver_;
     std::unique_ptr<SdlRenderer> renderer_;
     std::unique_ptr<ControlRelay> relay_;
+    // SdlRenderer の SDL_Quit() より先に破棄されるよう、renderer_ の後ろに配置する
+    std::unique_ptr<AudioReceiverThread> audio_receiver_;
 };
 
 #endif
