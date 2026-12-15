@@ -97,30 +97,45 @@ void SdlRenderer::render_frame(AVFrame* frame, const ControlState& state) {
     SDL_RenderClear(renderer_);
 
     // 映像の描画
-    if (state.cam_on == 1 && frame != nullptr) {
-        if (!texture_ || current_frame_width_ != frame->width || current_frame_height_ != frame->height) {
-            if (texture_) SDL_DestroyTexture(texture_);
-            current_frame_width_ = frame->width;
-            current_frame_height_ = frame->height;
-            texture_ = SDL_CreateTexture(
-                renderer_,
-                SDL_PIXELFORMAT_IYUV,
-                SDL_TEXTUREACCESS_STREAMING,
-                current_frame_width_,
-                current_frame_height_
-            );
+    if (state.cam_on == 1) {
+        if (frame != nullptr) {
+            if (!texture_ || current_frame_width_ != frame->width || current_frame_height_ != frame->height) {
+                if (texture_) SDL_DestroyTexture(texture_);
+                current_frame_width_ = frame->width;
+                current_frame_height_ = frame->height;
+                texture_ = SDL_CreateTexture(
+                    renderer_,
+                    SDL_PIXELFORMAT_IYUV,
+                    SDL_TEXTUREACCESS_STREAMING,
+                    current_frame_width_,
+                    current_frame_height_
+                );
+            }
+
+            if (texture_ != nullptr) {
+                SDL_UpdateYUVTexture(
+                    texture_, nullptr,
+                    frame->data[0], frame->linesize[0],
+                    frame->data[1], frame->linesize[1],
+                    frame->data[2], frame->linesize[2]
+                );
+            }
         }
 
-        SDL_UpdateYUVTexture(
-            texture_, nullptr,
-            frame->data[0], frame->linesize[0],
-            frame->data[1], frame->linesize[1],
-            frame->data[2], frame->linesize[2]
-        );
-
-        SDL_RenderCopy(renderer_, texture_, nullptr, nullptr);
+        // 新規フレームが間に合わなかった周期でも直前のテクスチャを描画し、黒チカを防ぐ
+        if (texture_ != nullptr) {
+            SDL_RenderCopy(renderer_, texture_, nullptr, nullptr);
+        }
     }
     else if (state.cam_on == 0) {
+        // カメラ停止時は古いテクスチャを破棄し、再開時の残像を防ぐ
+        if (texture_) {
+            SDL_DestroyTexture(texture_);
+            texture_ = nullptr;
+            current_frame_width_ = 0;
+            current_frame_height_ = 0;
+        }
+
         if (font_) {
             SDL_Color yellow = {255, 255, 0, 255};
             std::string stop_msg = "Camera Stopped";
